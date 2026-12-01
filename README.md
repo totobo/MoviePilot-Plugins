@@ -1,15 +1,19 @@
 # MoviePilot-Plugins (totobo)
 
 MoviePilot 第三方插件仓库：自研插件 + 对上游插件的二开修复版。
-兼容 MoviePilot v2 插件市场机制：在 MP「设定 → 自定义插件仓库」添加本仓库地址即可：
+兼容 MoviePilot v2 / v3 插件市场机制：在 MP「设定 → 自定义插件仓库」添加本仓库地址即可：
 
 ```
 https://github.com/totobo/MoviePilot-Plugins
 ```
 
+> **V3 用户（MoviePilot >= 3.0.0）**：本仓同时提供 `package.v3.json` + `plugins.v3/`，
+> MP 会按主版本自动选取（V2 索引里对应条目已标 `"v3": false`，不会误装旧实现）。
+> V2 用户继续用 `package.v2.json` + `plugins.v2/`，两套代码独立维护。
+
 ## 插件列表
 
-### SubscribeEpisodeGuard — 订阅集数守卫（自研，v1.1.0）
+### SubscribeEpisodeGuard — 订阅集数守卫（自研；V3 3.0.0 / V2 1.1.0）
 解决：**周更剧刚开播时 TMDB 季集数不全，订阅按旧集数下完即被误判"完成"结项，
 之后 TMDB 涨集数但已完成订阅无复活机制，缺集永远漏追。**
 
@@ -24,7 +28,7 @@ https://github.com/totobo/MoviePilot-Plugins
 - 保守判定：仅电视剧、非手动集数、宽限期内（从 max(订阅创建, 剧集首播) 起算，提前订阅未开播剧不失效）、TMDB 未完结、最新集在播窗口内才拦截；
 - 要求 MoviePilot >= v2.15.0；回滚 = 界面禁用插件，零数据改动。
 
-### SubscribeGroupFix — 订阅规则自动填充·修复版（二开 thsrite/SubscribeGroup v2.8.7）
+### SubscribeGroupFix — 订阅规则自动填充·修复版（二开；V3 3.0.0 基于 SubscribeGroup 3.0.0 / V2 2.8.7-fix.3）
 上游功能（下载后固化订阅条件 / 按二级分类预填规则），修复三处：
 
 1. **死规则修复**（上游 issue：[thsrite/MoviePilot-Plugins#364](https://github.com/thsrite/MoviePilot-Plugins/issues/364)）：
@@ -39,14 +43,20 @@ https://github.com/totobo/MoviePilot-Plugins
 
 > 与原版 `SubscribeGroup` 配置前缀、类名、目录均不同，可共存，但建议**卸载原版后再装本修复版**，避免双插件同时固化互相覆盖。
 
-## 目录结构（MP 市场标准）
+## 目录结构（MP 市场标准，v2 / v3 双轨）
 
 ```
 ├── package.v2.json                  # v2 插件索引
+├── package.v3.json                  # v3 插件索引（system_version >=3.0.0）
 ├── plugins.v2/
-│   ├── subscribegroupfix/           # SubscribeGroupFix
+│   ├── subscribegroupfix/           # SubscribeGroupFix 2.8.7-fix.3
 │   │   └── __init__.py
-│   └── subscribeepisodeguard/       # SubscribeEpisodeGuard
+│   └── subscribeepisodeguard/       # SubscribeEpisodeGuard 1.1.0
+│       └── __init__.py
+├── plugins.v3/
+│   ├── subscribegroupfix/           # SubscribeGroupFix 3.0.0（media_source/media_id）
+│   │   └── __init__.py
+│   └── subscribeepisodeguard/       # SubscribeEpisodeGuard 3.0.0
 │       └── __init__.py
 └── icons/
 ```
@@ -54,10 +64,14 @@ https://github.com/totobo/MoviePilot-Plugins
 ## 开发 / 发布
 
 - 目录名 = 插件类名小写（MP 加载器要求）
-- 索引 `package.v2.json` 中 key 为插件 ID（类名）
+- 索引 `package.v2.json` / `package.v3.json` 中 key 为插件 ID（类名）
 - 版本号变更写进对应插件的 `history`
+- **v2 / v3 双轨**：V3 实现只放 `plugins.v3/`，`package.v3.json` 条目声明 `system_version: ">=3.0.0"`；
+  V2 条目保持 `"v3": false`（V3 宿主不会回退加载旧实现）。两套代码不混改。
+- V3 实现优先用稳定入口：`app.sdk.*`、`app.db.oper.*`；媒体身份统一 `media_source + media_id`
+  （`resolve_media_identity` / `build_media_key`），不要再读写 `tmdbid`。
 - SubscribeEpisodeGuard 附单元测试：
-  `python3 tests/test_guard.py`（stub MP 依赖，本地直接可跑）
+  `python3 tests/test_guard.py`（stub MP 依赖，本地直接可跑；当前覆盖 V2 实现）
 
 ## License
 
