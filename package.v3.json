@@ -3,12 +3,13 @@
     "name": "订阅集数守卫",
     "description": "防止周更剧因 TMDB 集数滞后被订阅提前结项：否决过早完成 + 每日巡检已结项订阅，告警/自动复活。V3 版本（media_source/media_id 身份）。",
     "labels": "订阅",
-    "version": "3.0.0",
+    "version": "3.1.0",
     "icon": "https://raw.githubusercontent.com/totobo/MoviePilot-Plugins/main/icons/subscribeclear.png",
     "author": "totobo",
     "level": 2,
     "system_version": ">=3.0.0",
     "history": {
+      "v3.1.0": "巡检只统计已播出集数（air_date ≤ 今天），修掉 TMDB 季条目把未播未来集算成缺集导致天天误报的问题（现在就出发 S4 实例）；同一缺口当天只通知一次；复活结果按真实动作写文案（复活成功/已有活跃订阅跳过/失败）",
       "v3.0.0": "适配 MoviePilot V3：订阅/下载历史/订阅历史改用 media_source+media_id 与 Oper 新接口；巡检历史改 SubscribeHistoryOper.query；TMDB 调用改 TmdbChain/MediaChain；修复合入处理记录时 name/season 参数丢失导致巡检日志写入失败的问题"
     }
   },

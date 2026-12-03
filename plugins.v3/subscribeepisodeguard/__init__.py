@@ -1,5 +1,5 @@
 """
-SubscribeEpisodeGuard（订阅集数守卫）v3.0.0
+SubscribeEpisodeGuard（订阅集数守卫）v3.1.0
 
 兼容 MoviePilot V3（media_source + media_id 统一媒体身份）。
 
@@ -196,7 +196,7 @@ class SubscribeEpisodeGuard(_PluginBase):
     # 插件图标
     plugin_icon = "subscribe.png"
     # 插件版本
-    plugin_version = "3.0.0"
+    plugin_version = "3.1.0"
     # 插件作者
     plugin_author = "totobo"
     # 作者主页
@@ -220,6 +220,7 @@ class SubscribeEpisodeGuard(_PluginBase):
     _auto_resubscribe = False
     _notify_user = ""
     _exclude_keywords = ""
+    _sweep_aired_only = True
 
     _tmdb_module = None
     _last_manual_report = ""
@@ -248,9 +249,11 @@ class SubscribeEpisodeGuard(_PluginBase):
         self._auto_resubscribe = config.get("auto_resubscribe") is True
         self._notify_user = config.get("notify_user") or ""
         self._exclude_keywords = config.get("exclude_keywords") or ""
+        self._sweep_aired_only = config.get("sweep_aired_only") is not False
         logger.info(f"订阅集数守卫配置更新：enable={self._enabled} mode={self._mode} "
                     f"grace={self._grace_days}d veto={self._enable_completion_veto} "
                     f"raise={self._enable_refresh_raise} sweep={self._sweep_enable}/{self._sweep_days}d "
+                    f"aired_only={self._sweep_aired_only} "
                     f"auto_resub={self._auto_resubscribe}")
 
     def get_state(self) -> bool:
@@ -555,23 +558,90 @@ class SubscribeEpisodeGuard(_PluginBase):
             return
         for f in findings:
             logger.info(f"[守卫·巡检] 《{f['name']}》结项时 {f['old_total']} 集 → "
-                        f"TMDB 现 {f['new_total']} 集，缺 {f['missing']}")
+                        f"TMDB 现 {f['new_total']} 集（已播 {f.get('aired_total', f['new_total'])} 集），"
+                        f"缺 {f['missing']}")
+        # 同一缺口（历史 id + 缺失集完全一致）当天只通知一次，避免天天轰炸
+        fresh = [f for f in findings if self._should_notify(f)]
+        # 复活先执行，通知文案按真实结果写（复活成功/已有活跃订阅跳过/失败）
+        outcomes: Dict[str, str] = {}
+        if self._auto_resubscribe:
+            for f in findings:
+                outcomes[str(f["hist_id"])] = self._resubscribe(f)
+        if not fresh:
+            logger.info("[守卫·巡检] 缺口与已通知内容一致，跳过重复通知")
+            return
         lines = [f"《{f['name']}》({f['year']}) S{f['season']}：结项时 {f['old_total']} 集 → "
-                 f"现 {f['new_total']} 集，缺 {len(f['missing'])} 集"
+                 f"现 {f['new_total']} 集（已播 {f.get('aired_total', f['new_total'])} 集），"
+                 f"缺 {len(f['missing'])} 集"
                  f"（{'、'.join('E%02d' % e for e in f['missing'][:8])}"
-                 f"{'…' if len(f['missing']) > 8 else ''}）" for f in findings]
-        tail = "\n\n已自动重新订阅。" if self._auto_resubscribe else "\n\n可在 MP 重新订阅补齐，或开启自动复活。"
+                 f"{'…' if len(f['missing']) > 8 else ''}）" for f in fresh]
+        tail = self._sweep_tail(fresh, outcomes)
         try:
             self.post_message(
                 mtype=NotificationType.Plugin,
-                title=f"订阅守卫巡检：{len(findings)} 个订阅疑似提前结项",
+                title=f"订阅守卫巡检：{len(fresh)} 个订阅疑似提前结项",
                 text="\n".join(lines) + tail,
                 username=self._notify_user or None)
+            self._mark_notified(fresh)
         except Exception as e:
             logger.warning(f"[守卫·巡检] 通知发送失败：{e}")
-        if self._auto_resubscribe:
+
+    # ------------------------------------------------------------------
+    # 通知去重与文案（v3.1.0）
+    # ------------------------------------------------------------------
+
+    NOTIFY_STATE_KEY = "sweep_notify_state"
+
+    def _notify_state(self) -> Dict[str, Any]:
+        state = self.get_data(self.NOTIFY_STATE_KEY)
+        return state if isinstance(state, dict) else {}
+
+    def _should_notify(self, f: dict) -> bool:
+        """同一缺口同一天只通知一次；缺失集集合变化（真的又涨了集）才再次通知。"""
+        prev = self._notify_state().get(str(f.get("hist_id")))
+        if not isinstance(prev, dict):
+            return True
+        if prev.get("date") != datetime.date.today().isoformat():
+            return True
+        return list(prev.get("missing") or []) != list(f.get("missing") or [])
+
+    def _mark_notified(self, findings: List[dict]):
+        try:
+            state = self._notify_state()
+            today = datetime.date.today().isoformat()
+            cutoff = (datetime.date.today() - datetime.timedelta(days=60)).isoformat()
+            state = {k: v for k, v in state.items()
+                     if isinstance(v, dict) and (v.get("date") or "") >= cutoff}
             for f in findings:
-                self._resubscribe(f)
+                state[str(f.get("hist_id"))] = {
+                    "date": today, "missing": list(f.get("missing") or []),
+                    "name": f.get("name"), "season": f.get("season")}
+            self.save_data(self.NOTIFY_STATE_KEY, state)
+        except Exception as e:
+            logger.debug(f"[守卫·巡检] 通知状态写入失败（已忽略）：{e}")
+
+    def _sweep_tail(self, findings: List[dict], outcomes: Dict[str, str]) -> str:
+        """按真实复活结果生成结尾文案，不再一律写"已自动重新订阅"。"""
+        if not self._auto_resubscribe:
+            return "\n\n可在 MP 重新订阅补齐，或开启自动复活。"
+        revived, skipped, failed = [], [], []
+        for f in findings:
+            outcome = str(outcomes.get(str(f.get("hist_id")), "") or "")
+            sub_id = outcome.split(":", 1)[1] if ":" in outcome else ""
+            if outcome.startswith("revived"):
+                revived.append(f"《{f['name']}》(id={sub_id})")
+            elif outcome.startswith("skipped"):
+                skipped.append(f"《{f['name']}》(id={sub_id})")
+            elif outcome == "failed":
+                failed.append(f"《{f['name']}》")
+        parts = []
+        if revived:
+            parts.append("已自动重新订阅：" + "、".join(revived))
+        if skipped:
+            parts.append("已有活跃订阅，无需复活：" + "、".join(skipped))
+        if failed:
+            parts.append("复活失败，需人工处理：" + "、".join(failed))
+        return ("\n\n" + "\n".join(parts)) if parts else ""
 
     def sweep_once(self, now: Optional[datetime.datetime] = None,
                    max_items: int = 200) -> List[dict]:
@@ -596,13 +666,30 @@ class SubscribeEpisodeGuard(_PluginBase):
                 old_total = item.total_episode or 0
                 if new_total <= old_total:
                     continue
-                missing = [e for e in range(1, new_total + 1) if e not in covered_episodes(item)]
+                covered = covered_episodes(item)
+                today = now.date()
+                # 只统计「已播出」的集数：TMDB 季条目会把尚未播出的未来集数一起算进季集数，
+                # 不过滤会把周更剧/综艺的待播集误报成"缺十几集"（2026-12 现在就出发 S4 实例）。
+                aired: List[int] = []
+                for ep in (detail.get("episodes") or []):
+                    if not isinstance(ep, dict):
+                        continue
+                    number = ep.get("episode_number")
+                    if not isinstance(number, int) or number <= 0:
+                        continue
+                    if self._sweep_aired_only:
+                        air_date = parse_date(ep.get("air_date"))
+                        if air_date and air_date > today:
+                            continue
+                    aired.append(number)
+                missing = [e for e in aired if e not in covered]
                 if not missing:
                     continue
                 findings.append({
                     "hist_id": item.id, "name": item.name, "year": item.year,
                     "season": item.season, "tmdbid": item_tmdbid,
                     "old_total": old_total, "new_total": new_total,
+                    "aired_total": len(aired),
                     "missing": missing, "username": item.username,
                 })
             except Exception as e:
@@ -623,7 +710,8 @@ class SubscribeEpisodeGuard(_PluginBase):
             logger.warning(f"[守卫·巡检] 订阅历史读取失败：{e}")
             return []
 
-    def _resubscribe(self, f: dict):
+    def _resubscribe(self, f: dict) -> str:
+        """复活订阅；返回结果状态串：revived:<id> / skipped:<id> / failed / none。"""
         try:
             oper = SubscribeOper()
             try:
@@ -633,7 +721,7 @@ class SubscribeEpisodeGuard(_PluginBase):
                 if existing:
                     logger.info(f"[守卫·巡检] 《{f['name']}》已存在活跃订阅"
                                 f"(id={existing[0].id})，跳过复活")
-                    return
+                    return f"skipped:{existing[0].id}"
             except Exception:
                 pass
             mediainfo = MediaChain().recognize_media(
@@ -641,7 +729,7 @@ class SubscribeEpisodeGuard(_PluginBase):
                 mtype=MediaType.TV)
             if not mediainfo:
                 logger.warning(f"[守卫·巡检] TMDB 识别失败，跳过复活《{f['name']}》")
-                return
+                return "failed"
             season = f["season"]
             # 对齐历史订阅口径：本季已下载集写入 note，避免重复下载
             subscribeid, msg = oper.add(
@@ -656,8 +744,11 @@ class SubscribeEpisodeGuard(_PluginBase):
                                        name=f.get("name"), season=f.get("season"),
                                        subscribe_id=subscribeid,
                                        reason=f"重建订阅 id={subscribeid}")
+                return f"revived:{subscribeid}"
+            return "failed"
         except Exception as e:
             logger.warning(f"[守卫·巡检] 复活《{f['name']}》失败：{e}")
+            return "failed"
 
     # ------------------------------------------------------------------
     # 配置面板 / 命令
@@ -940,6 +1031,30 @@ class SubscribeEpisodeGuard(_PluginBase):
                         'content': [
                             {
                                 'component': 'VCol',
+                                'props': {'cols': 12, 'md': 3},
+                                'content': [
+                                    {'component': 'VSwitch', 'props': {
+                                        'model': 'sweep_aired_only',
+                                        'label': '只统计已播出集数'}}
+                                ]
+                            },
+                            {
+                                'component': 'VCol',
+                                'props': {'cols': 12, 'md': 9},
+                                'content': [
+                                    {'component': 'VAlert', 'props': {
+                                        'type': 'info', 'variant': 'text',
+                                        'text': '开启后巡检只把「已播出（air_date ≤ 今天）」的集记为缺口，'
+                                                '避免把 TMDB 已排期未播的未来集误报成缺集。建议保持开启。'}}
+                                ]
+                            },
+                        ]
+                    },
+                    {
+                        'component': 'VRow',
+                        'content': [
+                            {
+                                'component': 'VCol',
                                 'props': {'cols': 12},
                                 'content': [
                                     {'component': 'VTextarea', 'props': {
@@ -979,6 +1094,7 @@ class SubscribeEpisodeGuard(_PluginBase):
             "auto_resubscribe": False,
             "notify_user": "",
             "exclude_keywords": "",
+            "sweep_aired_only": True,
         }
 
     def get_command(self) -> List[Dict[str, Any]]:
@@ -1029,7 +1145,8 @@ class SubscribeEpisodeGuard(_PluginBase):
                                  username=username)
                 return
             text = "\n".join(
-                f"《{f['name']}》S{f['season']}：{f['old_total']} → {f['new_total']} 集，"
+                f"《{f['name']}》S{f['season']}：{f['old_total']} → {f['new_total']} 集"
+                f"（已播 {f.get('aired_total', f['new_total'])} 集），"
                 f"缺 {len(f['missing'])} 集" for f in findings)
             self.put_message(channel=channel, title=f"订阅守卫巡检：{len(findings)} 个疑似提前结项",
                              text=text, username=username)
